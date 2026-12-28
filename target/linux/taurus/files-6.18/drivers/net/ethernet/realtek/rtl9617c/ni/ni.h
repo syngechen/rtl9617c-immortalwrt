@@ -3,6 +3,7 @@
 #define RTL9617C_NI_PRIV_H
 
 #include <linux/atomic.h>
+#include <linux/bitmap.h>
 #include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
 #include <linux/if_vlan.h>
@@ -70,7 +71,8 @@
 #define RTL_NI_WIFI_RADIOS		2
 #define RTL_NI_WIFI_EQ_5G_BUFS		2496U
 #define RTL_NI_WIFI_EQ_2G_BUFS		1248U
-#define RTL_NI_WIFI_EQ_BUFS		RTL_NI_WIFI_EQ_5G_BUFS
+#define RTL_NI_WIFI_EQ_BUFS		(RTL_NI_WIFI_EQ_5G_BUFS > RTL_NI_WIFI_EQ_2G_BUFS ? \
+					 RTL_NI_WIFI_EQ_5G_BUFS : RTL_NI_WIFI_EQ_2G_BUFS)
 #define RTL_NI_WIFI_EQ_CHUNK_BUFS	256U
 #define RTL_NI_WIFI_EQ_CHUNKS		DIV_ROUND_UP(RTL_NI_WIFI_EQ_BUFS, \
 						     RTL_NI_WIFI_EQ_CHUNK_BUFS)
@@ -301,6 +303,7 @@ struct rtl_ni_wifi_radio {
 	u16 bid_base;
 	bool pool_ready;
 	bool active;
+	DECLARE_BITMAP(reclaim_bm, RTL_NI_WIFI_EQ_BUFS);
 	const struct rtl9617c_ni_dma_reset_ops *reset_ops;
 	void *reset_ctx;
 };
@@ -512,6 +515,10 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget);
 int rtl_ni_qm_wifi_radio_attach(struct rtl9617c_ni *ni, unsigned int slot,
 				struct rtl9617c_wifi_radio_info *info);
 void rtl_ni_qm_wifi_radio_detach(struct rtl9617c_ni *ni, unsigned int slot);
+unsigned int rtl_ni_qm_wifi_radio_reclaim_chains(struct rtl9617c_ni *ni,
+						 unsigned int slot,
+						 const u32 *heads,
+						 unsigned int count);
 int rtl_ni_qm_rss_apply(struct rtl9617c_ni *ni);
 int rtl_ni_qm_tx_deepq_apply(struct rtl9617c_ni *ni, bool enable);
 void rtl_ni_qm_register_ni(struct rtl9617c_ni *ni);

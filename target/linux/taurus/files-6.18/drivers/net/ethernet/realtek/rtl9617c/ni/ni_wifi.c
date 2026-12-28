@@ -241,7 +241,9 @@ int rtl9617c_ni_wifi_radio_attach(struct device *dev, unsigned int slot,
 
 	uplink = dmam_alloc_coherent(ni->dev, RTL_WIFI_UPLINK_DMA_BYTES,
 				     &uplink_dma, GFP_KERNEL);
-	if (!uplink || upper_32_bits(uplink_dma + RTL_WIFI_UPLINK_DMA_BYTES - 1)) {
+	if (!uplink ||
+	    upper_32_bits(uplink_dma + RTL_WIFI_UPLINK_DMA_BYTES - 1) ||
+	    (u64)uplink_dma + RTL_WIFI_UPLINK_DMA_BYTES > 0x20000000ULL) {
 		if (uplink)
 			dmam_free_coherent(ni->dev, RTL_WIFI_UPLINK_DMA_BYTES,
 					   uplink, uplink_dma);
@@ -320,6 +322,29 @@ void rtl9617c_ni_wifi_radio_detach(struct device *dev, unsigned int slot)
 		rtl_ni_engine_put(ni);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_wifi_radio_detach);
+
+unsigned int rtl9617c_ni_wifi_radio_reclaim_chains(struct device *dev,
+						   unsigned int slot,
+						   const u32 *heads,
+						   unsigned int count)
+{
+	struct rtl9617c_ni *ni;
+	unsigned int reclaimed = 0;
+
+	if (!dev || !heads || !count || slot >= RTL_NI_WIFI_RADIOS)
+		return 0;
+	ni = dev_get_drvdata(dev);
+	if (!ni)
+		return 0;
+
+	mutex_lock(&ni->wifi_radio_lock);
+	mutex_lock(&ni->lock);
+	reclaimed = rtl_ni_qm_wifi_radio_reclaim_chains(ni, slot, heads, count);
+	mutex_unlock(&ni->lock);
+	mutex_unlock(&ni->wifi_radio_lock);
+	return reclaimed;
+}
+EXPORT_SYMBOL_GPL(rtl9617c_ni_wifi_radio_reclaim_chains);
 
 u32 rtl9617c_ni_wifi_vp_read(struct device *dev, unsigned int slot)
 {
