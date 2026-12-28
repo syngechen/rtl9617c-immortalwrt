@@ -28,12 +28,13 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: '目标机型（天翼 TYFZA1 按网口与光芯片版本选择；all=全部机型）'
+        description: '目标机型（默认 tyfza1_2p5g_and_4ge 同时产出 2.5G 与 4GE 两份固件；也可单选或选 all）'
         required: true
-        default: 'tianyi_tyfza1_2p5g'
+        default: 'tyfza1_2p5g_and_4ge'
         type: choice
         options:
-          # ---- 天翼 TYFZA1 全系列 ----
+          # ---- 天翼 TYFZA1 组合与单机型 ----
+          - tyfza1_2p5g_and_4ge
           - tianyi_tyfza1_2p5g
           - tianyi_tyfza1_4ge
           - tianyi_tyfza1_2p5g_asic
@@ -89,6 +90,11 @@ on:
         required: false
         default: true
         type: boolean
+      apk_mirror:
+        description: '固件内在线 APK 软件源镜像（默认官方直连源 downloads.immortalwrt.org；切勿用 302 跳转源 mirrors.vsean.net；国内高速可选 mirror.nju.edu.cn/immortalwrt）'
+        required: false
+        default: 'https://downloads.immortalwrt.org'
+        type: string
       rtl9617c_pon:
         description: '9617c 组件：PON 控制套件'
         required: false
@@ -147,13 +153,14 @@ env:
   DIY_P2_SH: diy-part2.sh
 
   SOC: taurus
-  PROFILE: ${{ inputs.profile_custom || inputs.profile || 'tianyi_tyfza1_2p5g' }}
+  PROFILE: ${{ inputs.profile_custom || inputs.profile || 'tyfza1_2p5g_and_4ge' }}
   CONFIG_NAME: ${{ inputs.config_file || 'auto' }}
 
   ADD_PASSWALL: ${{ inputs.passwall }}
   ADD_VANTAGE: ${{ inputs.vantage }}
   VANTAGE_REF: ${{ inputs.vantage_ref || 'v1.3.8' }}
   DEFAULT_THEME_VANTAGE: ${{ inputs.default_theme_vantage }}
+  APK_MIRROR: ${{ inputs.apk_mirror || 'https://downloads.immortalwrt.org' }}
 
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
@@ -167,12 +174,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: rtl9617c-custom-${{ github.ref_name }}-${{ inputs.profile_custom || inputs.profile || 'tianyi_tyfza1_2p5g' }}
+  group: rtl9617c-custom-${{ github.ref_name }}-${{ inputs.profile_custom || inputs.profile || 'tyfza1_2p5g_and_4ge' }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Build ${{ inputs.profile_custom || inputs.profile || 'tianyi_tyfza1_2p5g' }}
+    name: Build ${{ inputs.profile_custom || inputs.profile || 'tyfza1_2p5g_and_4ge' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
 
@@ -192,7 +199,7 @@ jobs:
           echo "PassWall  : ${ADD_PASSWALL}"
           echo "Vantage   : ${ADD_VANTAGE} (${VANTAGE_REF}, default=${DEFAULT_THEME_VANTAGE})"
           echo "=========================================="
-          ALLOWED="youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_h10_ct_2p5g tianyi_tyfza1_2p5g tianyi_tyfca1_2p5g youhua_pt1570_r10_4ge tianyi_tyfza1_4ge tianyi_tyfza1_2p5g_asic tianyi_tyfza1_4ge_asic all"
+          ALLOWED="tyfza1_2p5g_and_4ge youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_h10_ct_2p5g tianyi_tyfza1_2p5g tianyi_tyfca1_2p5g youhua_pt1570_r10_4ge tianyi_tyfza1_4ge tianyi_tyfza1_2p5g_asic tianyi_tyfza1_4ge_asic all"
           ok=0
           for d in $ALLOWED; do [ "$d" = "${PROFILE}" ] && ok=1 && break; done
           if [ "$ok" != "1" ]; then
@@ -477,6 +484,30 @@ jobs:
           SCRIPT
           chmod +x openwrt/files/etc/uci-defaults/99-zzz-vantage-theme
 
+      - name: 优化固件内 APK 软件源（切换国内镜像并屏蔽 404 自建源）
+        run: |
+          mkdir -p openwrt/files/etc/uci-defaults
+          cat > openwrt/files/etc/uci-defaults/99-zzz-apk-mirror <<'SCRIPT'
+          #!/bin/sh
+          distfeeds="/etc/apk/repositories.d/distfeeds.list"
+          [ -f "$distfeeds" ] || exit 0
+          # 1) 替换为国内高速镜像（默认南京大学 NJU，实测 snapshots 5 个标准 feed 全 HTTP 200）
+          sed -i \
+            -e 's|https\?://downloads\.immortalwrt\.org|__APK_MIRROR__|g' \
+            -e 's|https\?://mirrors\.vsean\.net/openwrt|__APK_MIRROR__|g' \
+            "$distfeeds"
+          # 2) 注释镜像站不存在的 target 源、video 源与第三方自建 feed，彻底消除 apk update 404
+          sed -i -E \
+            -e 's|^(https?://.*/targets/(taurus|rtl9617c)/.*packages\.adb)$|# \1|' \
+            -e 's|^(https?://.*/packages/[^/]+/(video|rtl9617c|rtl9617c_toys|fttr|fttr_core|fttr_luci|passwall_packages|passwall_luci|vantage)/packages\.adb)$|# \1|' \
+            "$distfeeds"
+          exit 0
+          SCRIPT
+          sed -i "s|__APK_MIRROR__|${APK_MIRROR}|g" openwrt/files/etc/uci-defaults/99-zzz-apk-mirror
+          chmod +x openwrt/files/etc/uci-defaults/99-zzz-apk-mirror
+          echo "==== 预置 APK 软件源优化脚本 ===="
+          cat openwrt/files/etc/uci-defaults/99-zzz-apk-mirror
+
       - name: 强制目标平台与机型并执行 defconfig
         run: |
           cd openwrt
@@ -493,6 +524,14 @@ jobs:
               echo "CONFIG_TARGET_ALL_PROFILES=y"
               echo "CONFIG_TARGET_MULTI_PROFILE=y"
               echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+            elif [ "${PROFILE}" = "tyfza1_2p5g_and_4ge" ]; then
+              echo "CONFIG_TARGET_ALL_PROFILES=n"
+              echo "CONFIG_TARGET_MULTI_PROFILE=y"
+              echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+              echo "CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_tianyi_tyfza1_2p5g=y"
+              echo "CONFIG_TARGET_DEVICE_PACKAGES_taurus_generic_DEVICE_tianyi_tyfza1_2p5g=\"\""
+              echo "CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_tianyi_tyfza1_4ge=y"
+              echo "CONFIG_TARGET_DEVICE_PACKAGES_taurus_generic_DEVICE_tianyi_tyfza1_4ge=\"\""
             else
               echo "CONFIG_TARGET_ALL_PROFILES=n"
               echo "CONFIG_TARGET_MULTI_PROFILE=y"
@@ -516,7 +555,15 @@ jobs:
             exit 1
           fi
 
-          if [ "${PROFILE}" != "all" ]; then
+          if [ "${PROFILE}" = "all" ]; then
+            echo "✅ 已锁定多机型模式（all）"
+          elif [ "${PROFILE}" = "tyfza1_2p5g_and_4ge" ]; then
+            grep -q "^CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "::error::MULTI_PROFILE 未生效"; exit 1; }
+            grep -q "^CONFIG_TARGET_PER_DEVICE_ROOTFS=y" .config || { echo "::error::PER_DEVICE_ROOTFS 未生效"; exit 1; }
+            grep -q "^CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_tianyi_tyfza1_2p5g=y" .config || { echo "::error::未选中 tianyi_tyfza1_2p5g"; exit 1; }
+            grep -q "^CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_tianyi_tyfza1_4ge=y" .config || { echo "::error::未选中 tianyi_tyfza1_4ge"; exit 1; }
+            echo "✅ 已锁定双机型并行产出：tianyi_tyfza1_2p5g + tianyi_tyfza1_4ge"
+          else
             grep -q "^CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "::error::MULTI_PROFILE 未生效"; exit 1; }
             grep -q "^CONFIG_TARGET_PER_DEVICE_ROOTFS=y" .config || { echo "::error::PER_DEVICE_ROOTFS 未生效"; exit 1; }
             grep -q "^CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_${PROFILE}=y" .config || {
@@ -524,8 +571,6 @@ jobs:
               exit 1
             }
             echo "✅ 已锁定单机型 ${PROFILE}（PER_DEVICE_ROOTFS=y，设备驱动与 FTTR/FXS/WFO 自动合入）"
-          else
-            echo "✅ 已锁定多机型模式（all）"
           fi
 
       - name: 校验关键包与定制软件包
