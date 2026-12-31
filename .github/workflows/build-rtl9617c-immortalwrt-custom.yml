@@ -1,0 +1,910 @@
+# 放到 fork crysister/rtl9617c-immortalwrt 后的仓库里：
+#   .github/workflows/build-tyfza1-custom.yml
+# 触发方式：仓库页面 Actions -> Build RTL9617C ImmortalWrt Custom -> Run workflow -> 选择机型
+#
+# 特性说明：
+#   1) 基于 crysister/rtl9617c-immortalwrt 原生 openwrt-builder.yml 深度定制，完全复用仓库内置的
+#      build-env、diy-part1.sh、diy-part2.sh、apply-extra-packages.sh 与工具链指纹缓存。
+#   2) 默认机型锁定为天翼 TYFZA1（tianyi_tyfza1_2p5g），支持 4GE / ASIC 等全部 Taurus 机型。
+#   3) 默认编入 rtl9617c-packages 全家桶：
+#      - PON 控制套件 + 状态页温度挂件
+#      - 双核 PE 协处理器 + Wi-Fi 6 / WFO 硬件卸载（由 TYFZA1 DEVICE_PACKAGES 自动带入）
+#      - QoS v2 智能硬件流控与审计
+#      - IPTV v2 融合套件
+#      - MultiWAN 多宽带业务总控
+#      - FTTR 全光控制中心（openwrt-fttr + luci-app-fttr + kmod-tyfza1-cane-fpga）
+#      - FXS 原生 ARM64 电话口 / H.248 语音网关
+#   4) 额外编入并校验：
+#      - ZeroTier（zerotier + luci-app-zerotier + 中文语言包）
+#      - PassWall（luci-app-passwall + sing-box + xray-core + dnsmasq-full + 中文语言包，
+#        默认关闭冗余的 Shadowsocks-Rust 防拉起 rust/host 编译，并修补 Rust download-ci-llvm 兜底）
+#      - Vantage 主题与仪表盘（luci-theme-vantage + luci-app-vantage + luci-app-vantage-traffic + 中文，
+#        保留 Argon 满足校验，首次启动默认切换为 Vantage）
+#   5) 内置 fwupdate + luci-app-fwupdate 在线固件更新模块（适配 .itb 并默认指向当前 GitHub 仓库），
+#      默认自动发布 GitHub Release（带 DISTRIB_REVISION 后缀），路由器可在 LuCI 一键检测并升级。
+
+name: Build RTL9617C ImmortalWrt Custom
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: '目标机型（默认 tyfza1_2p5g_and_4ge 同时产出 2.5G 与 4GE 两份固件；也可单选或选 all）'
+        required: true
+        default: 'tyfza1_2p5g_and_4ge'
+        type: choice
+        options:
+          # ---- 天翼 TYFZA1 组合与单机型 ----
+          - tyfza1_2p5g_and_4ge
+          - tianyi_tyfza1_2p5g
+          - tianyi_tyfza1_4ge
+          - tianyi_tyfza1_2p5g_asic
+          - tianyi_tyfza1_4ge_asic
+          # ---- 其他 Taurus (RTL9617C / RTL9615C / RTL9607DM) 机型 ----
+          - tianyi_tyfca1_2p5g
+          - youhua_pt1500_h10_2p5g
+          - youhua_pt1500_h01_2p5g
+          - youhua_pt1570_h10_cu_2p5g
+          - youhua_pt1570_h10_ct_2p5g
+          - youhua_pt1570_r10_4ge
+          - all
+      profile_custom:
+        description: '自定义机型（填了则覆盖上方下拉；一般留空）'
+        required: false
+        default: ''
+      config_file:
+        description: '基础配置文件（一般保持 auto）'
+        required: false
+        default: 'auto'
+      upload_release:
+        description: '是否同时发布到 GitHub Release（默认 true，供路由器 fwupdate 在线检测升级）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      fwupdate:
+        description: '编入 fwupdate + luci-app-fwupdate 在线固件更新模块（对接当前仓库 Release）'
+        required: false
+        default: true
+        type: boolean
+      fwupdate_mirror:
+        description: 'fwupdate 默认下载加速前缀（可选，留空直连 GitHub，例如 https://ghfast.top/）'
+        required: false
+        default: ''
+        type: string
+      reuse_toolchain:
+        description: '复用工具链缓存（工具链未变可省 20~40 分钟）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      passwall:
+        description: '编入 PassWall（含 sing-box + xray-core + dnsmasq-full）'
+        required: false
+        default: true
+        type: boolean
+      vantage:
+        description: '编入 Vantage 主题与仪表盘'
+        required: false
+        default: true
+        type: boolean
+      vantage_ref:
+        description: 'Vantage 仓库 tag 或分支（如 v1.3.8 或 main）'
+        required: false
+        default: 'v1.3.8'
+      default_theme_vantage:
+        description: '首次启动默认将界面主题设为 Vantage（同时保留 Argon）'
+        required: false
+        default: true
+        type: boolean
+      apk_mirror:
+        description: '固件内在线 APK 软件源镜像（默认官方直连源 downloads.immortalwrt.org；切勿用 302 跳转源 mirrors.vsean.net；国内高速可选 mirror.nju.edu.cn/immortalwrt）'
+        required: false
+        default: 'https://downloads.immortalwrt.org'
+        type: string
+      rtl9617c_pon:
+        description: '9617c 组件：PON 控制套件'
+        required: false
+        default: true
+        type: boolean
+      rtl9617c_pe:
+        description: '9617c 组件：双核 PE 协处理器'
+        required: false
+        default: true
+        type: boolean
+      rtl9617c_qos_v2:
+        description: '9617c 组件：QoS v2 智能硬件流控与审计'
+        required: false
+        default: true
+        type: boolean
+      rtl9617c_iptv_v2:
+        description: '9617c 组件：IPTV v2 融合套件'
+        required: false
+        default: true
+        type: boolean
+      rtl9617c_multiwan:
+        description: '9617c 组件：多宽带业务总控（MultiWAN）'
+        required: false
+        default: true
+        type: boolean
+      rtl9617c_status_temp:
+        description: '9617c 组件：状态页温度挂件（依赖 PON）'
+        required: false
+        default: true
+        type: boolean
+      rtl9617c_fttr:
+        description: '9617c 组件：FTTR 控制中心（TYFZA1 生效）'
+        required: false
+        default: true
+        type: boolean
+      rtl9617c_fxs:
+        description: '9617c 组件：FXS 电话口 / H.248 语音网关'
+        required: false
+        default: true
+        type: boolean
+      extra_packages:
+        description: '额外编译的 package（空格或逗号分隔，如 luci-app-ttyd）'
+        required: false
+        default: ''
+        type: string
+
+env:
+  BUILD_ROOT: /workdir
+  SOURCE: ${{ github.repository }}
+  REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+  REPO_BRANCH: ${{ github.ref_name }}
+
+  FEEDS_CONF: ''
+  CONFIG_FILE: .config
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-part2.sh
+
+  SOC: taurus
+  PROFILE: ${{ inputs.profile_custom || inputs.profile || 'tyfza1_2p5g_and_4ge' }}
+  CONFIG_NAME: ${{ inputs.config_file || 'auto' }}
+
+  ADD_PASSWALL: ${{ inputs.passwall }}
+  ADD_VANTAGE: ${{ inputs.vantage }}
+  VANTAGE_REF: ${{ inputs.vantage_ref || 'v1.3.8' }}
+  DEFAULT_THEME_VANTAGE: ${{ inputs.default_theme_vantage }}
+  ADD_FWUPDATE: ${{ inputs.fwupdate }}
+  FWUPDATE_MIRROR: ${{ inputs.fwupdate_mirror || '' }}
+  APK_MIRROR: ${{ inputs.apk_mirror || 'https://downloads.immortalwrt.org' }}
+
+  UPLOAD_BIN_DIR: false
+  UPLOAD_FIRMWARE: true
+  UPLOAD_RELEASE: ${{ inputs.upload_release || 'true' }}
+  REUSE_TOOLCHAIN: ${{ inputs.reuse_toolchain || 'true' }}
+
+  TZ: Asia/Shanghai
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rtl9617c-custom-${{ github.ref_name }}-${{ inputs.profile_custom || inputs.profile || 'tyfza1_2p5g_and_4ge' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.profile_custom || inputs.profile || 'tyfza1_2p5g_and_4ge' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 环境自检
+        run: |
+          echo "=========================================="
+          echo "Realtek Taurus ImmortalWrt 定制构建参数"
+          echo "=========================================="
+          echo "Source    : ${SOURCE} (${REPO_URL})"
+          echo "Branch    : ${REPO_BRANCH}"
+          echo "SoC       : ${SOC}"
+          echo "Profile   : ${PROFILE}"
+          echo "PassWall  : ${ADD_PASSWALL}"
+          echo "Vantage   : ${ADD_VANTAGE} (${VANTAGE_REF}, default=${DEFAULT_THEME_VANTAGE})"
+          echo "fwupdate  : ${ADD_FWUPDATE} (repo=${SOURCE}, release=${UPLOAD_RELEASE})"
+          echo "=========================================="
+          ALLOWED="tyfza1_2p5g_and_4ge youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_h10_ct_2p5g tianyi_tyfza1_2p5g tianyi_tyfca1_2p5g youhua_pt1570_r10_4ge tianyi_tyfza1_4ge tianyi_tyfza1_2p5g_asic tianyi_tyfza1_4ge_asic all"
+          ok=0
+          for d in $ALLOWED; do [ "$d" = "${PROFILE}" ] && ok=1 && break; done
+          if [ "$ok" != "1" ]; then
+            echo "::error::profile '${PROFILE}' 不在支持列表：$ALLOWED"
+            exit 1
+          fi
+
+      - name: 编译环境准备
+        uses: ./.github/actions/build-env
+        with:
+          tz: ${{ env.TZ }}
+
+      - name: 准备源码目录
+        run: |
+          df -hT "$GITHUB_WORKSPACE"
+          mkdir -p /workdir
+          ln -sfn "$GITHUB_WORKSPACE" /workdir/openwrt
+          ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+          cd openwrt
+          echo "源码提交: $(git rev-parse --short HEAD)"
+          git log -1 --pretty=format:'  日期: %ci%n  标题: %s%n'
+
+      - name: 加载仓库自定义 feeds 与 PassWall / Vantage 源
+        env:
+          ADD_OPENCLASH: 'false'
+          ADD_PASSWALL2: 'false'
+          ADD_MOSDNS: 'false'
+          ADD_LUCKY: 'false'
+          ADD_FTTR: ${{ inputs.rtl9617c_fttr }}
+          ADD_FXS: ${{ inputs.rtl9617c_fxs }}
+        run: |
+          set -euo pipefail
+          chmod +x "$DIY_P1_SH"
+          cd openwrt
+          "$GITHUB_WORKSPACE/$DIY_P1_SH"
+
+          # 1) 追加 PassWall 1代 feeds（含 passwall-packages 与 passwall-luci）
+          if [ "$ADD_PASSWALL" = "true" ]; then
+            grep -q '^src-git passwall_packages ' feeds.conf.default || \
+              echo "src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main" >> feeds.conf.default
+            grep -q '^src-git passwall_luci ' feeds.conf.default || \
+              echo "src-git passwall_luci https://github.com/Openwrt-Passwall/openwrt-passwall.git;main" >> feeds.conf.default
+            echo "✅ 已追加 PassWall feeds"
+          fi
+
+          # 2) 单独克隆 Vantage 仓库并以本地 src-link 挂入 feeds
+          if [ "$ADD_VANTAGE" = "true" ]; then
+            VANTAGE_DIR="${GITHUB_WORKSPACE}/vantage-feed"
+            rm -rf "$VANTAGE_DIR"
+            ok=0
+            for i in 1 2 3; do
+              if GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "$VANTAGE_REF" \
+                   https://github.com/anothaDev/luci-theme-vantage.git "$VANTAGE_DIR"; then
+                ok=1; break
+              fi
+              echo "::warning::Vantage 克隆第 $i 次失败，8 秒后重试..."
+              sleep 8
+            done
+            [ "$ok" = "1" ] || { echo "::error::Vantage 仓库克隆失败"; exit 1; }
+            grep -q '^src-link vantage ' feeds.conf.default || \
+              echo "src-link vantage ${VANTAGE_DIR}" >> feeds.conf.default
+            echo "✅ 已追加 Vantage feed: ${VANTAGE_DIR}"
+          fi
+
+          echo "==== 最终 feeds.conf.default ===="
+          cat feeds.conf.default
+
+      - name: 集成 fwupdate 与 luci-app-fwupdate（适配 .itb 与当前仓库 Release）
+        if: env.ADD_FWUPDATE == 'true'
+        run: |
+          set -euo pipefail
+          ZWRT_TMP="${RUNNER_TEMP}/zwrt-fwupdate"
+          rm -rf "$ZWRT_TMP"
+          ok=0
+          for i in 1 2 3; do
+            if GIT_TERMINAL_PROMPT=0 git clone --depth 1 --filter=blob:none --sparse --branch next \
+                 https://github.com/fxfall/ZWRT.git "$ZWRT_TMP"; then
+              (cd "$ZWRT_TMP" && git sparse-checkout set package/utils/fwupdate package/utils/luci-app-fwupdate)
+              ok=1
+              break
+            fi
+            echo "::warning::fwupdate 源码拉取第 $i 次失败，8 秒后重试..."
+            rm -rf "$ZWRT_TMP"
+            sleep 8
+          done
+          [ "$ok" = "1" ] || { echo "::error::拉取 fxfall/ZWRT fwupdate 模块失败"; exit 1; }
+
+          rm -rf openwrt/package/utils/fwupdate openwrt/package/utils/luci-app-fwupdate
+          cp -a "$ZWRT_TMP/package/utils/fwupdate" openwrt/package/utils/
+          cp -a "$ZWRT_TMP/package/utils/luci-app-fwupdate" openwrt/package/utils/
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          source_repo = os.environ["SOURCE"]
+          mirror = os.environ.get("FWUPDATE_MIRROR", "").strip()
+
+          # 1) 修补 fwupdate.uc：默认指向当前 GitHub 仓库，支持 .itb 后缀并排除 initramfs 恢复镜像
+          uc_path = Path("openwrt/package/utils/fwupdate/files/fwupdate.uc")
+          uc = uc_path.read_text(encoding="utf-8")
+
+          old_repo = "const DEFAULT_REPO = 'cnjn/immortalwrt';"
+          assert old_repo in uc, "fwupdate.uc 中未找到 DEFAULT_REPO"
+          uc = uc.replace(old_repo, f"const DEFAULT_REPO = '{source_repo}';", 1)
+
+          old_match = "let m = match(name, /-(r[0-9]+(\\+[0-9]+)?-[0-9a-f]+)\\.bin$/);"
+          assert old_match in uc, "fwupdate.uc 中未找到 .bin 版本匹配正则"
+          new_match = (
+              "if (index(lc(name), 'initramfs') >= 0)\n"
+              "\t\t\tcontinue;\n\n"
+              "\t\tlet m = match(name, /-(r[0-9]+(\\+[0-9]+)?-[0-9a-f]+)\\.(bin|itb)$/);"
+          )
+          uc = uc.replace(old_match, new_match, 1)
+          uc_path.write_text(uc, encoding="utf-8")
+
+          # 2) 修补 fwupdate.config：预置当前仓库与可选加速镜像
+          cfg_path = Path("openwrt/package/utils/fwupdate/files/fwupdate.config")
+          cfg = cfg_path.read_text(encoding="utf-8")
+          cfg = cfg.replace("option repo 'cnjn/immortalwrt'", f"option repo '{source_repo}'")
+          if mirror:
+              cfg = cfg.replace("#option mirror ''", f"option mirror '{mirror}'")
+          cfg_path.write_text(cfg, encoding="utf-8")
+
+          print(f"✅ 已适配 fwupdate：repo={source_repo}, mirror={mirror or '(直连)'}, 支持 .itb/.bin")
+          PY
+
+      - name: 更新 feeds（含 rtl9617c 子模块与 PassWall 冲突清理）
+        run: |
+          set -euo pipefail
+          cd openwrt
+
+          n=0
+          until ./scripts/feeds update -a; do
+            n=$((n + 1))
+            [ "$n" -lt 3 ] || { echo "::error::feeds update 连续 3 次失败"; exit 1; }
+            sleep 10
+          done
+
+          # 确保 crysister/rtl9617c-packages 的全部 git submodule 拉齐
+          if [ -f feeds/rtl9617c/.gitmodules ]; then
+            (cd feeds/rtl9617c && git submodule update --init --recursive)
+          fi
+
+          # 清理官方 packages 中与 passwall_packages 冲突的代理内核/工具包并重建本地索引
+          if [ "$ADD_PASSWALL" = "true" ]; then
+            rm -rf feeds/packages/net/xray-core \
+                   feeds/packages/net/v2ray-geodata \
+                   feeds/packages/net/sing-box \
+                   feeds/packages/net/chinadns-ng \
+                   feeds/packages/net/dns2socks \
+                   feeds/packages/net/geoview \
+                   feeds/packages/net/hysteria \
+                   feeds/packages/net/ipt2socks \
+                   feeds/packages/net/microsocks \
+                   feeds/packages/net/naiveproxy \
+                   feeds/packages/net/shadowsocks-rust \
+                   feeds/packages/net/shadowsocksr-libev \
+                   feeds/packages/net/simple-obfs \
+                   feeds/packages/net/tcping \
+                   feeds/packages/net/v2ray-plugin \
+                   feeds/packages/net/xray-plugin \
+                   feeds/packages/net/shadow-tls \
+                   feeds/packages/net/smartdns \
+                   feeds/packages/net/trojan-plus \
+                   feeds/packages/net/tuic-client
+          fi
+
+          # 兜底修复 Rust 预编译 CI-LLVM 可能 404 的问题
+          if [ -f feeds/packages/lang/rust/Makefile ]; then
+            sed -i 's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' \
+              feeds/packages/lang/rust/Makefile
+          fi
+
+          # 重建本地索引（不联网），确保 feeds install 命中最新目录
+          ./scripts/feeds update -i
+
+          if [ -x feeds/rtl9617c/apply-luci-patches.sh ]; then
+            ./feeds/rtl9617c/apply-luci-patches.sh || true
+          fi
+
+      - name: 安装 feeds
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ./scripts/feeds install -a
+          if [ -d feeds/rtl9617c ]; then
+            ./scripts/feeds install -a -f -p rtl9617c
+          fi
+          if [ "$ADD_PASSWALL" = "true" ]; then
+            ./scripts/feeds install -a -f -p passwall_packages
+            ./scripts/feeds install -a -f -p passwall_luci
+          fi
+          if [ "$ADD_VANTAGE" = "true" ]; then
+            ./scripts/feeds install -a -f -p vantage
+          fi
+
+      - name: 加载基础配置与 diy-part2.sh
+        run: |
+          CFG=""
+          if [ "$CONFIG_NAME" = "auto" ]; then
+            if [ -e "configs/${PROFILE}.config" ]; then
+              CFG="configs/${PROFILE}.config"
+            elif [ -e "configs/${SOC}.config" ]; then
+              CFG="configs/${SOC}.config"
+            else
+              CFG="configs/taurus.config"
+            fi
+          elif [ -n "$CONFIG_NAME" ]; then
+            CFG="$CONFIG_NAME"
+          fi
+
+          if [ -n "$CFG" ] && [ -e "$CFG" ]; then
+            cp "$CFG" openwrt/.config
+            echo "✅ 已加载配置: $CFG"
+          elif [ -e "$CONFIG_FILE" ] && [ "$(wc -l < "$CONFIG_FILE")" -gt 5 ]; then
+            cp "$CONFIG_FILE" openwrt/.config
+            echo "✅ 已加载配置: $CONFIG_FILE"
+          else
+            echo "::error::找不到可用的基础配置文件"
+            exit 1
+          fi
+
+          if [ -e configs/release.config ]; then
+            echo "--- 叠加 configs/release.config 的额外包 ---"
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              case "$line" in \#*) continue ;; esac
+              sym="${line%%=*}"
+              grep -q "^${sym}=" openwrt/.config || echo "$line" >> openwrt/.config
+            done < configs/release.config
+          fi
+
+          chmod +x "$DIY_P2_SH"
+          cd openwrt
+          "$GITHUB_WORKSPACE/$DIY_P2_SH"
+
+      - name: 修复 4GE Issue #20（移除 gpio-keys 中误触发 Failsafe 的 led 节点）
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          dts = Path("openwrt/target/linux/taurus/dts/rtl9617c-tianyi-tyfza1-4ge.dts")
+          if not dts.exists():
+              print("未找到 4ge.dts，跳过")
+              raise SystemExit(0)
+          text = dts.read_text(encoding="utf-8")
+          # 仅移除 gpio-keys 中使用 KEY_LIGHTS_TOGGLE 的 led 按键节点
+          pattern = re.compile(
+              r'\n\t\tled\s*\{\n\t\t\tlabel\s*=\s*"led";\n\t\t\tlinux,code\s*=\s*<KEY_LIGHTS_TOGGLE>;\n[^\}]*\t\t\};\n',
+              re.MULTILINE,
+          )
+          new_text, count = pattern.subn("\n", text)
+          if count:
+              dts.write_text(new_text, encoding="utf-8")
+              print(f"✅ 已移除 4ge.dts 中导致 Failsafe 卡死的 gpio-keys/led 节点（共 {count} 处）")
+          else:
+              print("ℹ️ 4ge.dts 未发现问题节点（可能上游已修复），跳过")
+          PY
+
+      - name: 应用 rtl9617c 全家桶、ZeroTier、PassWall 与 Vantage 配置
+        env:
+          OPT_RTL9617C_PON: ${{ inputs.rtl9617c_pon }}
+          OPT_RTL9617C_PE: ${{ inputs.rtl9617c_pe }}
+          OPT_RTL9617C_QOS_V2: ${{ inputs.rtl9617c_qos_v2 }}
+          OPT_RTL9617C_QOS_V1: 'false'
+          OPT_RTL9617C_IPTV_V2: ${{ inputs.rtl9617c_iptv_v2 }}
+          OPT_RTL9617C_MULTIWAN: ${{ inputs.rtl9617c_multiwan }}
+          OPT_RTL9617C_STATUS_TEMP: ${{ inputs.rtl9617c_status_temp }}
+          OPT_OPENCLASH: 'false'
+          OPT_PASSWALL2: 'false'
+          OPT_MOSDNS: 'false'
+          OPT_LUCKY: 'false'
+          OPT_WIREGUARD: 'false'
+          EXTRA_PACKAGES: ${{ inputs.extra_packages || '' }}
+          OPTIONAL_PACKAGES_FILE: ${{ runner.temp }}/optional-packages.txt
+        run: |
+          set -euo pipefail
+          cd openwrt
+          bash "$GITHUB_WORKSPACE/.github/scripts/apply-extra-packages.sh"
+
+          enable_pkg() {
+            local pkg="$1"
+            sed -i "/^# CONFIG_PACKAGE_${pkg} is not set\$/d; /^CONFIG_PACKAGE_${pkg}=/d" .config
+            echo "CONFIG_PACKAGE_${pkg}=y" >> .config
+            printf '%s\n' "$pkg" >> "$OPTIONAL_PACKAGES_FILE"
+            echo "  + $pkg"
+          }
+
+          disable_pkg() {
+            local pkg="$1"
+            sed -i "/^CONFIG_PACKAGE_${pkg}=/d; /^# CONFIG_PACKAGE_${pkg} is not set\$/d" .config
+            echo "# CONFIG_PACKAGE_${pkg} is not set" >> .config
+            echo "  - $pkg"
+          }
+
+          echo "--- 确保 ZeroTier 已启用 ---"
+          enable_pkg zerotier
+          enable_pkg luci-app-zerotier
+          enable_pkg luci-i18n-zerotier-zh-cn
+
+          if [ "$ADD_PASSWALL" = "true" ]; then
+            echo "--- 启用 PassWall（含 sing-box / xray-core / dnsmasq-full）---"
+            enable_pkg dnsmasq-full
+            disable_pkg dnsmasq
+            enable_pkg luci-app-passwall
+            enable_pkg luci-i18n-passwall-zh-cn
+            enable_pkg sing-box
+            enable_pkg xray-core
+            # 关闭冗余的 Shadowsocks-Rust（由 sing-box / xray-core 覆盖，免编 rust/host）
+            disable_pkg luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client
+            disable_pkg luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server
+          fi
+
+          if [ "$ADD_VANTAGE" = "true" ]; then
+            echo "--- 启用 Vantage 主题与仪表盘 ---"
+            enable_pkg luci-theme-vantage
+            enable_pkg luci-app-vantage
+            enable_pkg luci-app-vantage-traffic
+            enable_pkg luci-i18n-vantage-theme-zh-cn
+            enable_pkg luci-i18n-vantage-zh-cn
+            enable_pkg luci-i18n-vantage-traffic-zh-cn
+          fi
+
+          if [ "$ADD_FWUPDATE" = "true" ]; then
+            echo "--- 启用 fwupdate 在线固件更新模块 ---"
+            enable_pkg fwupdate
+            enable_pkg luci-app-fwupdate
+            enable_pkg luci-i18n-fwupdate-zh-cn
+          fi
+
+          sort -u "$OPTIONAL_PACKAGES_FILE" -o "$OPTIONAL_PACKAGES_FILE"
+
+      - name: 预置默认主题为 Vantage（首次启动生效）
+        if: ${{ inputs.vantage && inputs.default_theme_vantage }}
+        run: |
+          mkdir -p openwrt/files/etc/uci-defaults
+          cat > openwrt/files/etc/uci-defaults/99-zzz-vantage-theme <<'SCRIPT'
+          #!/bin/sh
+          # 仅在镜像中存在 vantage 静态资源时切换默认主题
+          [ -f /www/luci-static/vantage/vantage.css ] || exit 0
+          if [ -f /etc/config/luci ] && [ "$(uci -q get luci.main.mediaurlbase)" != "/luci-static/vantage" ]; then
+              uci -q set luci.main.mediaurlbase='/luci-static/vantage'
+              uci -q commit luci
+          fi
+          rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+          exit 0
+          SCRIPT
+          chmod +x openwrt/files/etc/uci-defaults/99-zzz-vantage-theme
+
+      - name: 优化固件内 APK 软件源（切换国内镜像并屏蔽 404 自建源）
+        run: |
+          mkdir -p openwrt/files/etc/uci-defaults
+          cat > openwrt/files/etc/uci-defaults/99-zzz-apk-mirror <<'SCRIPT'
+          #!/bin/sh
+          distfeeds="/etc/apk/repositories.d/distfeeds.list"
+          [ -f "$distfeeds" ] || exit 0
+          # 1) 替换为国内高速镜像（默认南京大学 NJU，实测 snapshots 5 个标准 feed 全 HTTP 200）
+          sed -i \
+            -e 's|https\?://downloads\.immortalwrt\.org|__APK_MIRROR__|g' \
+            -e 's|https\?://mirrors\.vsean\.net/openwrt|__APK_MIRROR__|g' \
+            "$distfeeds"
+          # 2) 注释镜像站不存在的 target 源、video 源与第三方自建 feed，彻底消除 apk update 404
+          sed -i -E \
+            -e 's|^(https?://.*/targets/(taurus|rtl9617c)/.*packages\.adb)$|# \1|' \
+            -e 's|^(https?://.*/packages/[^/]+/(video|rtl9617c|rtl9617c_toys|fttr|fttr_core|fttr_luci|passwall_packages|passwall_luci|vantage)/packages\.adb)$|# \1|' \
+            "$distfeeds"
+          exit 0
+          SCRIPT
+          sed -i "s|__APK_MIRROR__|${APK_MIRROR}|g" openwrt/files/etc/uci-defaults/99-zzz-apk-mirror
+          chmod +x openwrt/files/etc/uci-defaults/99-zzz-apk-mirror
+          echo "==== 预置 APK 软件源优化脚本 ===="
+          cat openwrt/files/etc/uci-defaults/99-zzz-apk-mirror
+
+      - name: 强制目标平台与机型并执行 defconfig
+        run: |
+          cd openwrt
+          sed -i -E "/^CONFIG_TARGET_(taurus|rtl9617c)[=_]|^# CONFIG_TARGET_(taurus|rtl9617c)[ =_]/d" .config
+          sed -i -E "/^CONFIG_TARGET_DEVICE_|^# CONFIG_TARGET_DEVICE_/d" .config
+          sed -i -E "/^CONFIG_TARGET_ALL_PROFILES|^# CONFIG_TARGET_ALL_PROFILES/d" .config
+          sed -i -E "/^CONFIG_TARGET_MULTI_PROFILE|^# CONFIG_TARGET_MULTI_PROFILE/d" .config
+          sed -i -E "/^CONFIG_TARGET_PER_DEVICE_ROOTFS|^# CONFIG_TARGET_PER_DEVICE_ROOTFS/d" .config
+
+          {
+            echo "CONFIG_TARGET_taurus=y"
+            echo "CONFIG_TARGET_taurus_generic=y"
+            if [ "${PROFILE}" = "all" ]; then
+              echo "CONFIG_TARGET_ALL_PROFILES=y"
+              echo "CONFIG_TARGET_MULTI_PROFILE=y"
+              echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+            elif [ "${PROFILE}" = "tyfza1_2p5g_and_4ge" ]; then
+              echo "CONFIG_TARGET_ALL_PROFILES=n"
+              echo "CONFIG_TARGET_MULTI_PROFILE=y"
+              echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+              echo "CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_tianyi_tyfza1_2p5g=y"
+              echo "CONFIG_TARGET_DEVICE_PACKAGES_taurus_generic_DEVICE_tianyi_tyfza1_2p5g=\"\""
+              echo "CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_tianyi_tyfza1_4ge=y"
+              echo "CONFIG_TARGET_DEVICE_PACKAGES_taurus_generic_DEVICE_tianyi_tyfza1_4ge=\"\""
+            else
+              echo "CONFIG_TARGET_ALL_PROFILES=n"
+              echo "CONFIG_TARGET_MULTI_PROFILE=y"
+              echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+              echo "CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_${PROFILE}=y"
+              echo "CONFIG_TARGET_DEVICE_PACKAGES_taurus_generic_DEVICE_${PROFILE}=\"\""
+            fi
+          } >> .config
+
+          DC_LOG="${RUNNER_TEMP}/defconfig.log"
+          if ! make defconfig > "${DC_LOG}" 2>&1; then
+            echo "::error::make defconfig 失败"
+            tail -80 "${DC_LOG}" | sed 's/^/::error::  /'
+            exit 1
+          fi
+          tail -5 "${DC_LOG}"
+
+          if grep -q "changes choice state" "${DC_LOG}"; then
+            echo "::error::defconfig 出现 choice state 冲突"
+            grep -n -B2 "changes choice state" "${DC_LOG}" | sed 's/^/::error::  /'
+            exit 1
+          fi
+
+          if [ "${PROFILE}" = "all" ]; then
+            echo "✅ 已锁定多机型模式（all）"
+          elif [ "${PROFILE}" = "tyfza1_2p5g_and_4ge" ]; then
+            grep -q "^CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "::error::MULTI_PROFILE 未生效"; exit 1; }
+            grep -q "^CONFIG_TARGET_PER_DEVICE_ROOTFS=y" .config || { echo "::error::PER_DEVICE_ROOTFS 未生效"; exit 1; }
+            grep -q "^CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_tianyi_tyfza1_2p5g=y" .config || { echo "::error::未选中 tianyi_tyfza1_2p5g"; exit 1; }
+            grep -q "^CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_tianyi_tyfza1_4ge=y" .config || { echo "::error::未选中 tianyi_tyfza1_4ge"; exit 1; }
+            echo "✅ 已锁定双机型并行产出：tianyi_tyfza1_2p5g + tianyi_tyfza1_4ge"
+          else
+            grep -q "^CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "::error::MULTI_PROFILE 未生效"; exit 1; }
+            grep -q "^CONFIG_TARGET_PER_DEVICE_ROOTFS=y" .config || { echo "::error::PER_DEVICE_ROOTFS 未生效"; exit 1; }
+            grep -q "^CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_${PROFILE}=y" .config || {
+              echo "::error::设备未选中: CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_${PROFILE}=y"
+              exit 1
+            }
+            echo "✅ 已锁定单机型 ${PROFILE}（PER_DEVICE_ROOTFS=y，设备驱动与 FTTR/FXS/WFO 自动合入）"
+          fi
+
+      - name: 校验关键包与定制软件包
+        env:
+          OPTIONAL_PACKAGES_FILE: ${{ runner.temp }}/optional-packages.txt
+        run: |
+          LIST="${{ github.workspace }}/.github/required-packages.txt"
+          cd openwrt
+
+          HAS_DNSMASQ_FULL=""
+          if grep -q '^CONFIG_PACKAGE_dnsmasq-full=y' .config; then
+            HAS_DNSMASQ_FULL=1
+          fi
+
+          if [ -f "$LIST" ]; then
+            CLEAN="$(mktemp)"
+            sed 's/#.*//' "$LIST" | tr -d ' \t\r' | grep -v '^$' > "$CLEAN" || true
+            MISS=""
+            BAD=""
+            while IFS= read -r p; do
+              [ -z "$p" ] && continue
+              case "$p" in
+                \!*)
+                  q="${p#!}"
+                  if [ -f "$OPTIONAL_PACKAGES_FILE" ] && grep -qxF "$q" "$OPTIONAL_PACKAGES_FILE"; then
+                    continue
+                  fi
+                  if [ "$q" = "dnsmasq_full_ipset" ] && [ -n "$HAS_DNSMASQ_FULL" ]; then
+                    continue
+                  fi
+                  if grep -q "^CONFIG_PACKAGE_${q}=y" .config; then
+                    echo "::error::${q} 不应启用（清单带 ! 前缀）"
+                    BAD="$BAD $q"
+                  fi
+                  ;;
+                *)
+                  if [ "$p" = "dnsmasq" ] && [ -n "$HAS_DNSMASQ_FULL" ]; then
+                    continue
+                  fi
+                  grep -q "^CONFIG_PACKAGE_${p}=y" .config || MISS="$MISS $p"
+                  ;;
+              esac
+            done < "$CLEAN"
+            rm -f "$CLEAN"
+            [ -z "$MISS" ] || { echo "::error::required-packages.txt 中以下包未生效:$MISS"; exit 1; }
+            [ -z "$BAD" ] || exit 1
+            echo "✅ 基础 required-packages.txt 校验通过"
+          fi
+
+          if [ -f "$OPTIONAL_PACKAGES_FILE" ] && [ -s "$OPTIONAL_PACKAGES_FILE" ]; then
+            MISS=""
+            while IFS= read -r pkg; do
+              [ -z "$pkg" ] && continue
+              grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || MISS="$MISS $pkg"
+            done < "$OPTIONAL_PACKAGES_FILE"
+            if [ -n "$MISS" ]; then
+              echo "::error::以下定制包在 defconfig 后被丢弃:$MISS"
+              exit 1
+            fi
+            echo "✅ 全部定制包校验通过: $(tr '\n' ' ' < "$OPTIONAL_PACKAGES_FILE")"
+          fi
+
+      - name: 计算工具链指纹
+        id: tc
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/toolchain-fingerprint.sh" /workdir/openwrt
+
+      - name: 恢复工具链缓存
+        id: tc_cache
+        if: env.REUSE_TOOLCHAIN == 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+            build_dir/toolchain-*
+            build_dir/host
+          key: toolchain-v3-${{ steps.tc.outputs.fingerprint }}
+          restore-keys: |
+            toolchain-v2-${{ steps.tc.outputs.fingerprint }}
+            toolchain-${{ steps.tc.outputs.fingerprint }}
+
+      - name: 修正工具链缓存时间戳
+        if: env.REUSE_TOOLCHAIN == 'true' && steps.tc_cache.outputs.cache-matched-key != ''
+        run: |
+          cd /workdir/openwrt
+          DIRS="staging_dir/host build_dir/host"
+          for d in staging_dir/toolchain-* build_dir/toolchain-*; do [ -d "$d" ] && DIRS="$DIRS $d"; done
+          FUT=$(date -d 'now + 6 hours' '+%Y-%m-%d %H:%M:%S')
+          find $DIRS -type f \
+            ! -path '*/stamp/*' ! -name '.built*' ! -name '.configured*' \
+            ! -name '.prepared*' ! -name '.installed*' \
+            -exec touch -h {} + 2>/dev/null || true
+          find $DIRS \( -path '*/stamp/*' -o -name '.built*' -o -name '.configured*' \
+               -o -name '.prepared*' -o -name '.installed*' \) \
+            -exec touch -h -d "$FUT" {} + 2>/dev/null || true
+          for f in staging_dir/.prepared staging_dir/host/.prepared; do
+            [ -e "$f" ] && touch -h -d "$FUT" "$f" || true
+          done
+
+      - name: 计算下载缓存 key
+        id: dlkey
+        run: |
+          H=$(LC_ALL=C grep -vE '^[[:space:]]*#|^[[:space:]]*$' /workdir/openwrt/.config \
+              | LC_ALL=C sort | md5sum | cut -c1-16)
+          echo "hash=$H" >> "$GITHUB_OUTPUT"
+          echo "下载缓存 key: dl-$H"
+
+      - name: 缓存下载目录
+        uses: actions/cache@v5
+        with:
+          path: dl
+          key: dl-${{ steps.dlkey.outputs.hash }}
+          restore-keys: |
+            dl-
+
+      - name: 下载源码包
+        run: |
+          cd openwrt
+          make download -j8 || make download -j1 V=s
+          find dl -maxdepth 1 -type f -size -1024c -printf '%s\t%p\n' -exec rm -f {} + || true
+
+      - name: 编译固件
+        id: compile
+        shell: bash
+        run: |
+          set -o pipefail
+          cd openwrt
+          echo "$(nproc) thread compile"
+          if ! make -j"$(nproc)" 2>&1 | tee build.log; then
+            echo "::warning::并行编译失败，启动单线程 V=s 抓取精确错误..."
+            make -j1 V=s 2>&1 | tee build-j1.log || {
+              {
+                echo "### 编译失败摘要（run #${{ github.run_number }}）"
+                echo '```'
+                tail -n 100 build-j1.log
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            }
+          fi
+          echo "status=success" >> "$GITHUB_OUTPUT"
+          grep -oE '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_]+_DEVICE_[A-Za-z0-9_.-]+=y' .config \
+            | sed -r 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_(.*)=y$/\1/' \
+            | paste -sd'+' - > DEVICE_NAME || true
+          DN="$(cat DEVICE_NAME 2>/dev/null | tr -d '\r\n')"
+          [ -n "${DN}" ] || DN="${PROFILE}"
+          echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
+          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
+
+      - name: 保存工具链缓存
+        if: >-
+          always() && env.REUSE_TOOLCHAIN == 'true'
+          && steps.tc.outcome == 'success'
+          && steps.tc.outputs.fingerprint != ''
+          && steps.tc_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+            build_dir/toolchain-*
+            build_dir/host
+          key: toolchain-v3-${{ steps.tc.outputs.fingerprint }}
+
+      - name: 整理产物并输出摘要
+        id: organize
+        if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+        run: |
+          cd openwrt/bin/targets/*/*
+          rm -rf packages
+          echo "FIRMWARE=$(pwd -P)" >> "$GITHUB_ENV"
+          echo "status=success" >> "$GITHUB_OUTPUT"
+          ls -lh
+          {
+            echo "### 构建成功：\`${PROFILE}\`"
+            echo '```'
+            ls -lh *.itb *.bin *.manifest 2>/dev/null || ls -lh
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传固件产物
+        uses: actions/upload-artifact@v4
+        if: steps.organize.outputs.status == 'success' && !cancelled()
+        with:
+          name: Taurus_Custom${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+          path: ${{ env.FIRMWARE }}
+          retention-days: 30
+
+      - name: 失败时上传编译日志
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log${{ env.DEVICE_NAME }}-${{ github.run_number }}
+          path: |
+            openwrt/build.log
+            openwrt/build-j1.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 发布 GitHub Release（带 DISTRIB_REVISION 供 fwupdate 在线更新）
+        if: steps.organize.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 1) 提取与固件内部 /etc/openwrt_release 完全一致的 DISTRIB_REVISION
+          REV=""
+          REL_FILE="$(find openwrt/build_dir -path '*/root-*/etc/openwrt_release' -type f 2>/dev/null | head -n 1 || true)"
+          if [ -n "$REL_FILE" ] && [ -f "$REL_FILE" ]; then
+            REV="$(sed -n "s/^DISTRIB_REVISION='\(.*\)'$/\1/p" "$REL_FILE" | head -n 1 || true)"
+          fi
+          if [ -z "$REV" ] && [ -x openwrt/scripts/getver.sh ]; then
+            REV="$(cd openwrt && ./scripts/getver.sh 2>/dev/null || true)"
+          fi
+          echo "固件 DISTRIB_REVISION: ${REV:-<unknown>}"
+
+          # 2) 整理 Release 资产：为 sysupgrade 固件追加 -${REV} 后缀以匹配 fwupdate 规则
+          RELEASE_DIR="${RUNNER_TEMP}/release-assets"
+          rm -rf "$RELEASE_DIR"
+          mkdir -p "$RELEASE_DIR"
+          for f in "${FIRMWARE}"/*; do
+            [ -f "$f" ] || continue
+            bn="$(basename "$f")"
+            case "$bn" in
+              *sysupgrade*.itb|*sysupgrade*.bin)
+                if [ -n "$REV" ] && [[ ! "$bn" =~ -r[0-9]+(\+[0-9]+)?-[0-9a-f]+\.(itb|bin)$ ]]; then
+                  ext="${bn##*.}"
+                  stem="${bn%.*}"
+                  cp -a "$f" "${RELEASE_DIR}/${stem}-${REV}.${ext}"
+                else
+                  cp -a "$f" "${RELEASE_DIR}/${bn}"
+                fi
+                ;;
+              *)
+                cp -a "$f" "${RELEASE_DIR}/${bn}"
+                ;;
+            esac
+          done
+
+          echo "==== Release 上传文件清单 ===="
+          ls -lh "$RELEASE_DIR"
+
+          TAG="taurus-custom-$(date +"%Y.%m.%d-%H%M")"
+          {
+            echo "Realtek Taurus ImmortalWrt Custom (${PROFILE})"
+            echo ""
+            echo "- 源码: ${SOURCE}@${REPO_BRANCH}"
+            echo "- 版本号 (DISTRIB_REVISION): \`${REV:-unknown}\`"
+            echo "- 机型: \`${PROFILE}\`"
+            echo "- 内置组件: rtl9617c-packages 全家桶 + ZeroTier + PassWall=${ADD_PASSWALL} + Vantage=${ADD_VANTAGE} + fwupdate=${ADD_FWUPDATE}"
+            echo "- 在线更新: 已适配 \`fwupdate\`，路由器可在 **系统 → 固件更新** 自动检测并升级"
+            echo "- 构建时间: $(date +'%Y-%m-%d %H:%M:%S %Z')"
+          } > release.txt
+          gh release create "$TAG" "${RELEASE_DIR}"/* \
+            --title "$TAG (${REV:-custom})" \
+            --notes-file release.txt
